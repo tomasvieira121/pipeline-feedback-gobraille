@@ -172,7 +172,8 @@ class DetectionValidator:
             is_dynamic = "dynamic" in category.lower()
             max_dist = self.max_distance_dynamic if is_dynamic else self.max_distance_static
 
-            if distance > max_dist:
+            # detections without distance (unknown) skip this check
+            if distance != math.inf and distance > max_dist:
                 logger.info(
                     "Detection '%s' (track=%s) dropped: distance %.1f m > maximum %.1f m for category '%s'.",
                     obj_class, track_id, distance, max_dist, category,

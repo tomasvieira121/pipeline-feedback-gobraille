@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
+import queue
+import sys
+import threading
+import time
 from abc import ABC, abstractmethod
+from collections import deque
 from typing import Any, Iterator, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -30,8 +37,8 @@ class Metadata(BaseModel):
 class GlobalContext(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    scene_type: str = "urban"
-    surface: str = "sidewalk"
+    scene_type: str | None = None
+    surface: str | None = None
     main_hazard: str | None = None
     overall_risk_level: float | str | None = None
 
@@ -49,7 +56,7 @@ class Classification(BaseModel):
 class SpatialMetrics(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    estimated_distance: float = 0.0
+    estimated_distance: float | None = None  # None means distance unknown
     azimuth_deg: float = 0.0
     bbox_normalized: list[float] | None = None
 
@@ -180,6 +187,399 @@ class StreamInputSource(BaseInputSource):
             return next(self._iterator)
         except StopIteration:
             return None
+
+
+# plasma core compatibility mode
+# converts the plasma core JSONL contract (one payload per frame) into the internal FrameInput contract
+
+# frame size of the plasma core network input (not sent in the payload)
+PLASMA_FRAME_WIDTH: int = 768
+PLASMA_FRAME_HEIGHT: int = 384
+
+# horizontal field of view of the camera, used to convert bbox center into azimuth (assumed value)
+PLASMA_HFOV_DEG: float = 69.0
+
+# walking corridor limits as a fraction of the frame width (plasma core contract, section 6)
+PLASMA_CORRIDOR_MIN: float = 0.30
+PLASMA_CORRIDOR_MAX: float = 0.70
+
+# objects inside the corridor and closer than this are considered to block the path
+PLASMA_BLOCKING_DISTANCE_M: float = 2.0
+
+# time window used to estimate approach speed and lateral movement per track
+PLASMA_HISTORY_WINDOW_S: float = 1.0
+PLASMA_MIN_HISTORY_S: float = 0.3
+PLASMA_MIN_APPROACH_SPEED: float = 0.3   # m/s
+PLASMA_LATERAL_SHIFT: float = 0.05       # fraction of the frame width
+
+# no line for longer than this is a pipeline failure, not an empty scene
+PLASMA_STALL_TIMEOUT_S: float = 2.0
+
+# a timestamp going back by more than this means the plasma core service restarted (track ids restart too)
+PLASMA_RESTART_BACKJUMP_S: float = 1.0
+
+# ranges of the plasma core classes (contract, section 6), used instead of the default 10 m / 20 m limits
+PLASMA_MAX_DISTANCE_STATIC_M: float = 6.0
+PLASMA_MAX_DISTANCE_DYNAMIC_M: float = 12.0
+
+# boxes of the same class overlapping more than this are the same object seen twice (e.g. car and truck)
+PLASMA_DUPLICATE_IOU: float = 0.5
+
+# classes that can change trajectory by themselves
+PLASMA_DYNAMIC_CLASSES: set[str] = {"person", "vehicle", "car", "truck", "bus", "motorcycle", "bicycle"}
+
+
+# adapter from the plasma core payload to the FrameInput contract
+class PlasmaCoreAdapter:
+
+    def __init__(
+        self,
+        frame_width: int = PLASMA_FRAME_WIDTH,
+        frame_height: int = PLASMA_FRAME_HEIGHT,
+        hfov_deg: float = PLASMA_HFOV_DEG,
+        history_window_s: float = PLASMA_HISTORY_WINDOW_S,
+    ) -> None:
+        self.frame_width = frame_width
+        self.frame_height = frame_height
+        self.hfov_deg = hfov_deg
+        self.history_window_s = history_window_s
+
+        # per track samples of (timestamp, distance, x_center)
+        self._track_history: dict[int, deque[tuple[float, float | None, float]]] = {}
+
+        # ocr texts found in the last converted payload
+        self.last_ocr_texts: list[dict[str, Any]] = []
+
+        # age of the detection result when the host received it (None outside the device)
+        self.last_capture_age_ms: float | None = None
+
+        # restart detection: timestamp of the last payload and pending restart flag
+        self._last_timestamp: float | None = None
+        self._restart_detected = False
+
+    # clears the per track history
+    def reset(self) -> None:
+        self._track_history.clear()
+        self.last_ocr_texts = []
+        self.last_capture_age_ms = None
+        self._last_timestamp = None
+        self._restart_detected = False
+
+    # returns true once if the plasma core service restarted since the last call
+    def consume_restart(self) -> bool:
+        restarted = self._restart_detected
+        self._restart_detected = False
+        return restarted
+
+    # intersection over union of two [x1, y1, x2, y2] boxes
+    def compute_iou(self, box_a: list[int], box_b: list[int]) -> float:
+        ix1, iy1 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
+        ix2, iy2 = min(box_a[2], box_b[2]), min(box_a[3], box_b[3])
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        area_a = max(0, box_a[2] - box_a[0]) * max(0, box_a[3] - box_a[1])
+        area_b = max(0, box_b[2] - box_b[0]) * max(0, box_b[3] - box_b[1])
+        union = area_a + area_b - inter
+        return inter / union if union > 0 else 0.0
+
+    # removes objects of the same class that overlap, keeping the most confident one
+    def remove_duplicates(self, objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        ordered = sorted(
+            objects,
+            key=lambda o: (o.get("confidence", 0.0), o.get("risk", 0)),
+            reverse=True,
+        )
+        kept: list[dict[str, Any]] = []
+        for obj in ordered:
+            is_duplicate = any(
+                other.get("class_name") == obj.get("class_name")
+                and self.compute_iou(other["bbox_xyxy"], obj["bbox_xyxy"]) >= PLASMA_DUPLICATE_IOU
+                for other in kept
+            )
+            if not is_duplicate:
+                kept.append(obj)
+        return kept
+
+    # converts [x1, y1, x2, y2] in pixels to normalized [x_center, y_center, width, height]
+    def bbox_to_normalized(self, bbox: list[int]) -> list[float]:
+        x1, y1, x2, y2 = bbox
+        w, h = float(self.frame_width), float(self.frame_height)
+        values = [(x1 + x2) / 2.0 / w, (y1 + y2) / 2.0 / h, (x2 - x1) / w, (y2 - y1) / h]
+        return [round(max(0.0, min(1.0, v)), 4) for v in values]
+
+    # converts the horizontal bbox center into degrees (negative is left, positive is right)
+    def compute_azimuth(self, x_center: float) -> float:
+        half_tan = math.tan(math.radians(self.hfov_deg) / 2.0)
+        return round(math.degrees(math.atan((2.0 * x_center - 1.0) * half_tan)), 1)
+
+    # plasma core risk (0 to 5) into the 3 level scale used by the pipeline
+    def risk_to_level(self, risk: int) -> str:
+        if risk >= 4:
+            return "high"
+        if risk >= 2:
+            return "medium"
+        return "low"
+
+    # estimates movement state and approach speed (m/s) from the recent samples of a track
+    def update_motion(
+        self,
+        track_id: int,
+        timestamp: float,
+        distance: float | None,
+        x_center: float,
+    ) -> tuple[str | None, float | None]:
+        history = self._track_history.setdefault(track_id, deque())
+        history.append((timestamp, distance, x_center))
+        while history and timestamp - history[0][0] > self.history_window_s:
+            history.popleft()
+
+        t0, d0, x0 = history[0]
+        dt = timestamp - t0
+        if dt < PLASMA_MIN_HISTORY_S:
+            return None, None
+
+        speed = None
+        if distance is not None and d0 is not None:
+            speed = (d0 - distance) / dt
+
+        if speed is not None and speed >= PLASMA_MIN_APPROACH_SPEED:
+            return "approaching", round(speed, 2)
+        if speed is not None and speed <= -PLASMA_MIN_APPROACH_SPEED:
+            return "moving_away", round(speed, 2)
+        if abs(x_center - x0) >= PLASMA_LATERAL_SHIFT:
+            return "lateral_movement", None if speed is None else round(speed, 2)
+        return "stationary", None if speed is None else round(speed, 2)
+
+    # spatial relation with the walking corridor
+    def compute_spatial_relation(self, x_center: float, distance: float | None) -> str:
+        if x_center < PLASMA_CORRIDOR_MIN:
+            return "left"
+        if x_center > PLASMA_CORRIDOR_MAX:
+            return "right"
+        if distance is not None and distance <= PLASMA_BLOCKING_DISTANCE_M:
+            return "blocking_path"
+        return "ahead"
+
+    # converts a single plasma core object, returns None if it should not enter the pipeline
+    def convert_object(self, obj: dict[str, Any], timestamp: float) -> dict[str, Any] | None:
+        track_id = obj.get("track_id")
+        if track_id is None or track_id < 0:
+            track_id = None  # -1 means no track, the validator drops detections without track_id
+
+        # car, truck and bus stay as vehicle: the subclass is not reliable enough to be spoken
+        class_name = obj.get("class_name", "unknown")
+        distance = obj.get("distance_m")
+        bbox_norm = self.bbox_to_normalized(obj["bbox_xyxy"])
+        x_center = bbox_norm[0]
+
+        movement: dict[str, Any] = {}
+        if track_id is not None:
+            state, speed = self.update_motion(track_id, timestamp, distance, x_center)
+            if state is not None:
+                movement["movement_state"] = state
+            if speed is not None:
+                movement["approach_delta"] = speed
+
+        spatial: dict[str, Any] = {
+            "bbox_normalized": bbox_norm,
+            "azimuth_deg": self.compute_azimuth(x_center),
+        }
+        if distance is not None:
+            spatial["estimated_distance"] = distance
+
+        semantic: dict[str, Any] = {
+            "risk_level": self.risk_to_level(obj.get("risk", 0)),
+            "spatial_relation": self.compute_spatial_relation(x_center, distance),
+        }
+        if "vehicle_on_crosswalk" in obj.get("infractions", []):
+            semantic["surface_relation"] = "on_crosswalk"
+
+        category = "dynamic" if class_name in PLASMA_DYNAMIC_CLASSES else "static"
+
+        return {
+            "track_id": track_id,
+            "classification": {
+                "class": class_name,
+                "confidence": obj.get("confidence", 0.0),
+                "category": category,
+            },
+            "spatial_metrics": spatial,
+            "movement": movement,
+            "semantic_relations": semantic,
+        }
+
+    # converts a full plasma core payload into the FrameInput dictionary format
+    def convert(self, payload: dict[str, Any]) -> dict[str, Any]:
+        timestamp = float(payload.get("timestamp_unix", 0.0))
+        objects = payload.get("objects", [])
+
+        # a timestamp going back means the service restarted, so old track ids are meaningless
+        if self._last_timestamp is not None and timestamp < self._last_timestamp - PLASMA_RESTART_BACKJUMP_S:
+            self._track_history.clear()
+            self._restart_detected = True
+            logger.warning("Reinício do Plasma Core detetado (timestamp recuou).")
+        self._last_timestamp = timestamp
+
+        capture_age = (payload.get("metrics") or {}).get("capture_age_ms")
+        self.last_capture_age_ms = float(capture_age) if capture_age is not None else None
+
+        detections: list[dict[str, Any]] = []
+        ocr_texts: list[dict[str, Any]] = []
+        max_risk = 0
+        hazard = None
+
+        # only tracks confirmed by plasma core enter the pipeline
+        confirmed = [obj for obj in objects if obj.get("confirmed", False)]
+
+        for obj in confirmed:
+            text = obj.get("text")
+            if text and text.strip():
+                ocr_texts.append({"track_id": obj.get("track_id"), "text": text.strip(), "risk": obj.get("risk", 0)})
+
+        # risk 0 means beyond the class range, not worth a warning
+        candidates = self.remove_duplicates([obj for obj in confirmed if obj.get("risk", 0) > 0])
+
+        for obj in candidates:
+            risk = obj.get("risk", 0)
+            det = self.convert_object(obj, timestamp)
+            if det is None:
+                continue
+            detections.append(det)
+            max_risk = max(max_risk, risk)
+            if hazard is None and obj.get("infractions"):
+                hazard = obj["infractions"][0]
+
+        # forget tracks that left the scene
+        for tid in list(self._track_history.keys()):
+            history = self._track_history[tid]
+            if not history or timestamp - history[-1][0] > self.history_window_s:
+                del self._track_history[tid]
+
+        self.last_ocr_texts = ocr_texts
+
+        global_context: dict[str, Any] = {"overall_risk_level": round(max_risk / 5.0, 2)}
+        if hazard is not None:
+            global_context["main_hazard"] = hazard
+
+        return {
+            "metadata": {"timestamp": timestamp, "source": "plasma_core"},
+            "global_context": global_context,
+            "detections": detections,
+        }
+
+
+# input source reading JSONL lines (one frame per line) from a file or stdin
+# without an adapter the lines are passed as they are (internal contract), with an adapter they are converted
+class JsonlInputSource(BaseInputSource):
+
+    def __init__(
+        self,
+        path: str | None = None,
+        follow: bool = False,
+        adapter: PlasmaCoreAdapter | None = None,
+        poll_timeout_s: float = 0.2,
+        max_buffer: int = 256,
+    ) -> None:
+        self.path = None if path in (None, "-") else path
+        self.follow = follow
+        self.adapter = adapter
+        self.poll_timeout_s = poll_timeout_s
+
+        # each item is (line, time the line was read)
+        self._lines: queue.Queue[tuple[str, float]] = queue.Queue(maxsize=max_buffer)
+        self._finished = threading.Event()
+        self._last_line_time = time.monotonic()
+
+        # time the last returned frame was read from the source (perf_counter clock)
+        self.last_frame_arrival: float = time.perf_counter()
+
+        self._reader_thread = threading.Thread(target=self._reader_worker, daemon=True)
+        self._reader_thread.start()
+
+    # background thread that reads complete lines as soon as they are written
+    def _reader_worker(self) -> None:
+        stream = None
+        try:
+            stream = sys.stdin if self.path is None else open(self.path, "r", encoding="utf-8")
+            pending = ""
+            while True:
+                chunk = stream.readline()
+                if not chunk:
+                    if self.follow and self.path is not None:
+                        time.sleep(0.02)
+                        continue
+                    break
+                pending += chunk
+                if not pending.endswith("\n"):
+                    continue  # line still being written
+                line, pending = pending.strip(), ""
+                if not line:
+                    continue
+                self._last_line_time = time.monotonic()
+                if self._lines.full():
+                    try:
+                        self._lines.get_nowait()
+                        logger.warning("Buffer cheio, frame mais antigo descartado.")
+                    except queue.Empty:
+                        pass
+                self._lines.put((line, time.perf_counter()))
+        except Exception as e:
+            logger.error("Falha na leitura da fonte JSONL: %s", e)
+        finally:
+            if stream is not None and stream is not sys.stdin:
+                stream.close()
+            self._finished.set()
+
+    # returns the next converted frame, or None on timeout / invalid line
+    def get_frame(self) -> dict[str, Any] | None:
+        try:
+            line, arrival = self._lines.get(timeout=self.poll_timeout_s)
+        except queue.Empty:
+            return None
+        self.last_frame_arrival = arrival
+        try:
+            data = json.loads(line)
+            return data if self.adapter is None else self.adapter.convert(data)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+            logger.error("Linha JSONL inválida, descartada: %s", e)
+            return None
+
+    # returns and clears the ocr texts of the last converted frame
+    def take_ocr_texts(self) -> list[dict[str, Any]]:
+        if self.adapter is None:
+            return []
+        texts = self.adapter.last_ocr_texts
+        self.adapter.last_ocr_texts = []
+        return texts
+
+    # age of the detection result in the last converted frame, as reported by plasma core
+    def last_capture_age_ms(self) -> float | None:
+        return None if self.adapter is None else self.adapter.last_capture_age_ms
+
+    # true once if the plasma core service restarted since the last call
+    def consume_restart(self) -> bool:
+        return False if self.adapter is None else self.adapter.consume_restart()
+
+    # seconds since the last line was received
+    def seconds_since_last_line(self) -> float:
+        return time.monotonic() - self._last_line_time
+
+    # true when the source ended and every buffered line was consumed
+    def is_finished(self) -> bool:
+        return self._finished.is_set() and self._lines.empty()
+
+
+# jsonl input source with the plasma core adapter
+class PlasmaCoreInputSource(JsonlInputSource):
+
+    def __init__(
+        self,
+        path: str | None = None,
+        follow: bool = False,
+        adapter: PlasmaCoreAdapter | None = None,
+        poll_timeout_s: float = 0.2,
+        max_buffer: int = 256,
+    ) -> None:
+        super().__init__(path, follow, adapter or PlasmaCoreAdapter(), poll_timeout_s, max_buffer)
 
 
 # input handler for receiving and normalizing frames
