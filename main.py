@@ -278,8 +278,8 @@ class EventGate:
 # plasma core mode helpers
 
 # fixed messages spoken when the plasma core stops or resumes writing lines
-PLASMA_STALL_MESSAGE: str = "Atenção. Sistema de visão indisponível."
-PLASMA_RECOVERED_MESSAGE: str = "Sistema de visão restabelecido."
+PLASMA_STALL_MESSAGE: str = "Attention. Vision system unavailable."
+PLASMA_RECOVERED_MESSAGE: str = "Vision system restored."
 
 
 # selects stable ocr texts and speaks them directly, without going through the SLM
