@@ -12,9 +12,9 @@ import time
 from typing import Any
 
 from modules.input import (
+    DirectInputSource,
     FrameInput,
     InputHandler,
-    JsonlInputSource,
     PLASMA_HFOV_DEG,
     PLASMA_MAX_DISTANCE_DYNAMIC_M,
     PLASMA_MAX_DISTANCE_STATIC_M,
@@ -213,16 +213,12 @@ class FeedbackPipeline:
         self.shutdown()
 
 
-# plasma core mode
-
-# fixed messages spoken when the plasma core stops or resumes writing lines
-PLASMA_STALL_MESSAGE: str = "Atenção. Sistema de visão indisponível."
-PLASMA_RECOVERED_MESSAGE: str = "Sistema de visão restabelecido."
+# continuous stream orchestration (shared by --stream and --plasma)
 
 RISK_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3}
 
 
-# decides when the SLM should be called, so that 13 Hz frames do not trigger one inference each
+# decides when the SLM should be called, so that continuous frame streams do not trigger one inference each
 class EventGate:
 
     def __init__(
@@ -273,6 +269,13 @@ class EventGate:
             self._announced = ranks
             self._last_time = now
         return due
+
+
+# plasma core mode helpers
+
+# fixed messages spoken when the plasma core stops or resumes writing lines
+PLASMA_STALL_MESSAGE: str = "Atenção. Sistema de visão indisponível."
+PLASMA_RECOVERED_MESSAGE: str = "Sistema de visão restabelecido."
 
 
 # selects stable ocr texts and speaks them directly, without going through the SLM
@@ -401,7 +404,7 @@ class AnnouncementWorker:
 # stall_timeout_s is the maximum time without lines before a vision failure is announced (None disables it)
 def run_stream(
     pipeline: FeedbackPipeline,
-    source: JsonlInputSource,
+    source: DirectInputSource,
     stall_timeout_s: float | None = None,
     label: str = "Stream",
 ) -> None:
@@ -417,7 +420,8 @@ def run_stream(
         gate.reset()
         ocr.reset()
 
-    logger.info("%s mode started (source: %s, follow: %s).", label, source.path or "stdin", source.follow)
+    src_desc = "stdin" if source.path == "-" else (source.path or "push")
+    logger.info("%s mode started (source: %s, follow: %s).", label, src_desc, source.follow)
 
     try:
         while True:
@@ -548,7 +552,7 @@ def main() -> None:
             use_tts=args.tts,
         )
         try:
-            source = JsonlInputSource(path=args.stream, follow=args.follow)
+            source = DirectInputSource(path=args.stream, follow=args.follow)
             run_stream(pipeline, source, label="Stream")
         finally:
             pipeline.shutdown()

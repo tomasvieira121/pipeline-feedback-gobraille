@@ -158,22 +158,125 @@ class BaseInputSource(ABC):
         pass
 
 
-# direct input source for pushing frames
+# direct input source for real-time execution
+# supports single-frame push() when path is None, or continuous JSONL streaming from a file or '-' (stdin)
 class DirectInputSource(BaseInputSource):
 
-    def __init__(self) -> None:
-        self._current_frame: dict[str, Any] | str | None = None
+    def __init__(
+        self,
+        path: str | None = None,
+        follow: bool = False,
+        adapter: PlasmaCoreAdapter | None = None,
+        poll_timeout_s: float = 0.2,
+        max_buffer: int = 256,
+    ) -> None:
+        self.path = path
+        self.follow = follow
+        self.adapter = adapter
+        self.poll_timeout_s = poll_timeout_s
 
+        self._stream_mode = path is not None
+        self._current_frame: dict[str, Any] | str | None = None
+        self._lines: queue.Queue[tuple[str, float]] = queue.Queue(maxsize=max_buffer)
+        self._finished = threading.Event()
+        self._last_line_time = time.monotonic()
+
+        # time the last returned frame arrived (perf_counter clock)
+        self.last_frame_arrival: float = time.perf_counter()
+
+        if self._stream_mode:
+            self._reader_thread = threading.Thread(target=self._reader_worker, daemon=True)
+            self._reader_thread.start()
+        else:
+            self._finished.set()
+
+    # pushes a single frame directly in memory (only when path is None)
     def push(self, frame: dict[str, Any] | str | FrameInput) -> None:
+        if self._stream_mode:
+            raise RuntimeError("push() is only supported when DirectInputSource is created without a path.")
         if isinstance(frame, FrameInput):
             self._current_frame = frame.model_dump(exclude_none=True, by_alias=True)
         else:
             self._current_frame = frame
 
+    # background thread that reads complete JSONL lines as soon as they are written
+    def _reader_worker(self) -> None:
+        stream = None
+        try:
+            stream = sys.stdin if self.path == "-" else open(self.path, "r", encoding="utf-8")
+            pending = ""
+            while True:
+                chunk = stream.readline()
+                if not chunk:
+                    if self.follow and self.path != "-":
+                        time.sleep(0.02)
+                        continue
+                    break
+                pending += chunk
+                if not pending.endswith("\n"):
+                    continue  # line still being written
+                line, pending = pending.strip(), ""
+                if not line:
+                    continue
+                self._last_line_time = time.monotonic()
+                if self._lines.full():
+                    try:
+                        self._lines.get_nowait()
+                        logger.warning("Buffer cheio, frame mais antigo descartado.")
+                    except queue.Empty:
+                        pass
+                self._lines.put((line, time.perf_counter()))
+        except Exception as e:
+            logger.error("Falha na leitura da fonte JSONL: %s", e)
+        finally:
+            if stream is not None and stream is not sys.stdin:
+                stream.close()
+            self._finished.set()
+
+    # returns the next frame (from push buffer or JSONL stream), or None if unavailable / invalid
     def get_frame(self) -> dict[str, Any] | str | None:
-        frame = self._current_frame
-        self._current_frame = None
-        return frame
+        if not self._stream_mode:
+            frame = self._current_frame
+            self._current_frame = None
+            if frame is not None:
+                self.last_frame_arrival = time.perf_counter()
+            return frame
+
+        try:
+            line, arrival = self._lines.get(timeout=self.poll_timeout_s)
+        except queue.Empty:
+            return None
+        self.last_frame_arrival = arrival
+        try:
+            data = json.loads(line)
+            return data if self.adapter is None else self.adapter.convert(data)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+            logger.error("Linha JSONL inválida, descartada: %s", e)
+            return None
+
+    # returns and clears the ocr texts of the last converted frame
+    def take_ocr_texts(self) -> list[dict[str, Any]]:
+        if self.adapter is None:
+            return []
+        texts = self.adapter.last_ocr_texts
+        self.adapter.last_ocr_texts = []
+        return texts
+
+    # age of the detection result in the last converted frame, as reported by plasma core
+    def last_capture_age_ms(self) -> float | None:
+        return None if self.adapter is None else self.adapter.last_capture_age_ms
+
+    # true once if the source service restarted since the last call
+    def consume_restart(self) -> bool:
+        return False if self.adapter is None else self.adapter.consume_restart()
+
+    # seconds since the last line was received
+    def seconds_since_last_line(self) -> float:
+        return time.monotonic() - self._last_line_time
+
+    # true when the source ended and every buffered line was consumed
+    def is_finished(self) -> bool:
+        return self._finished.is_set() and self._lines.empty()
 
 
 # stream input source wrapping an iterable
@@ -467,119 +570,24 @@ class PlasmaCoreAdapter:
         }
 
 
-# input source reading JSONL lines (one frame per line) from a file or stdin
-# without an adapter the lines are passed as they are (internal contract), with an adapter they are converted
-class JsonlInputSource(BaseInputSource):
+# direct input source configured with the plasma core adapter
+class PlasmaCoreInputSource(DirectInputSource):
 
     def __init__(
         self,
-        path: str | None = None,
+        path: str | None = "-",
         follow: bool = False,
         adapter: PlasmaCoreAdapter | None = None,
         poll_timeout_s: float = 0.2,
         max_buffer: int = 256,
     ) -> None:
-        self.path = None if path in (None, "-") else path
-        self.follow = follow
-        self.adapter = adapter
-        self.poll_timeout_s = poll_timeout_s
-
-        # each item is (line, time the line was read)
-        self._lines: queue.Queue[tuple[str, float]] = queue.Queue(maxsize=max_buffer)
-        self._finished = threading.Event()
-        self._last_line_time = time.monotonic()
-
-        # time the last returned frame was read from the source (perf_counter clock)
-        self.last_frame_arrival: float = time.perf_counter()
-
-        self._reader_thread = threading.Thread(target=self._reader_worker, daemon=True)
-        self._reader_thread.start()
-
-    # background thread that reads complete lines as soon as they are written
-    def _reader_worker(self) -> None:
-        stream = None
-        try:
-            stream = sys.stdin if self.path is None else open(self.path, "r", encoding="utf-8")
-            pending = ""
-            while True:
-                chunk = stream.readline()
-                if not chunk:
-                    if self.follow and self.path is not None:
-                        time.sleep(0.02)
-                        continue
-                    break
-                pending += chunk
-                if not pending.endswith("\n"):
-                    continue  # line still being written
-                line, pending = pending.strip(), ""
-                if not line:
-                    continue
-                self._last_line_time = time.monotonic()
-                if self._lines.full():
-                    try:
-                        self._lines.get_nowait()
-                        logger.warning("Buffer cheio, frame mais antigo descartado.")
-                    except queue.Empty:
-                        pass
-                self._lines.put((line, time.perf_counter()))
-        except Exception as e:
-            logger.error("Falha na leitura da fonte JSONL: %s", e)
-        finally:
-            if stream is not None and stream is not sys.stdin:
-                stream.close()
-            self._finished.set()
-
-    # returns the next converted frame, or None on timeout / invalid line
-    def get_frame(self) -> dict[str, Any] | None:
-        try:
-            line, arrival = self._lines.get(timeout=self.poll_timeout_s)
-        except queue.Empty:
-            return None
-        self.last_frame_arrival = arrival
-        try:
-            data = json.loads(line)
-            return data if self.adapter is None else self.adapter.convert(data)
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
-            logger.error("Linha JSONL inválida, descartada: %s", e)
-            return None
-
-    # returns and clears the ocr texts of the last converted frame
-    def take_ocr_texts(self) -> list[dict[str, Any]]:
-        if self.adapter is None:
-            return []
-        texts = self.adapter.last_ocr_texts
-        self.adapter.last_ocr_texts = []
-        return texts
-
-    # age of the detection result in the last converted frame, as reported by plasma core
-    def last_capture_age_ms(self) -> float | None:
-        return None if self.adapter is None else self.adapter.last_capture_age_ms
-
-    # true once if the plasma core service restarted since the last call
-    def consume_restart(self) -> bool:
-        return False if self.adapter is None else self.adapter.consume_restart()
-
-    # seconds since the last line was received
-    def seconds_since_last_line(self) -> float:
-        return time.monotonic() - self._last_line_time
-
-    # true when the source ended and every buffered line was consumed
-    def is_finished(self) -> bool:
-        return self._finished.is_set() and self._lines.empty()
-
-
-# jsonl input source with the plasma core adapter
-class PlasmaCoreInputSource(JsonlInputSource):
-
-    def __init__(
-        self,
-        path: str | None = None,
-        follow: bool = False,
-        adapter: PlasmaCoreAdapter | None = None,
-        poll_timeout_s: float = 0.2,
-        max_buffer: int = 256,
-    ) -> None:
-        super().__init__(path, follow, adapter or PlasmaCoreAdapter(), poll_timeout_s, max_buffer)
+        super().__init__(
+            path="-" if path is None else path,
+            follow=follow,
+            adapter=adapter or PlasmaCoreAdapter(),
+            poll_timeout_s=poll_timeout_s,
+            max_buffer=max_buffer,
+        )
 
 
 # input handler for receiving and normalizing frames
