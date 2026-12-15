@@ -112,6 +112,7 @@ def main():
             min_persistence_frames=2,
             max_missed_frames=3,
             top_n=3,
+            wait_for_tts=True,
         )
     except Exception as e:
         print(f"Failed to initialize FeedbackPipeline: {e}")

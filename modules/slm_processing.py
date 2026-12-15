@@ -196,6 +196,7 @@ class OllamaClient:
         max_tokens: int = 60,
         tts: Any = None,
         dominant_risk: str = "default",
+        wait_for_tts: bool = False,
     ) -> tuple[str, dict]:
 
         payload = {
@@ -269,8 +270,8 @@ class OllamaClient:
         if tts is not None and buffer.strip():
             tts.process_chunk(buffer.strip(), risk_level=dominant_risk, on_first_audio=_on_first_audio)
 
-        # wait for TTS synthesis of current warning to finish before finalizing metrics
-        if tts is not None:
+        # wait for TTS synthesis/playback to finish only when requested (e.g., simulations)
+        if tts is not None and wait_for_tts:
             tts.wait_until_done(timeout=4.0)
 
         t_end = time.perf_counter()
@@ -374,7 +375,12 @@ class SLMProcessor:
         return warning_text, dominant_risk
 
     # runs inference with streaming and returns full latency/token metrics
-    def process_stream(self, prioritized_payload: dict, tts: Any = None) -> tuple[str, dict]:
+    def process_stream(
+        self,
+        prioritized_payload: dict,
+        tts: Any = None,
+        wait_for_tts: bool = False,
+    ) -> tuple[str, dict]:
 
         dominant_risk, system_prompt, user_message, max_tokens = self.prepare_inference(prioritized_payload)
 
@@ -384,6 +390,7 @@ class SLMProcessor:
             max_tokens=max_tokens,
             tts=tts,
             dominant_risk=dominant_risk,
+            wait_for_tts=wait_for_tts,
         )
 
         metrics["dominant_risk"] = dominant_risk

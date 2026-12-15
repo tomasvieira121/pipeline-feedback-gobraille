@@ -76,6 +76,7 @@ class FeedbackPipeline:
         top_n: int = 3,
         max_distance_static: float = MAX_DISTANCE_STATIC,
         max_distance_dynamic: float = MAX_DISTANCE_DYNAMIC,
+        wait_for_tts: bool = False,
     ) -> None:
         load_env_file()
 
@@ -89,6 +90,7 @@ class FeedbackPipeline:
         self.top_n = top_n
         self.max_distance_static = max_distance_static
         self.max_distance_dynamic = max_distance_dynamic
+        self.wait_for_tts = wait_for_tts
 
         # Initialize validation and prioritization 
         self.validation_pipeline = ValidationPrioritizationPipeline(
@@ -172,7 +174,9 @@ class FeedbackPipeline:
 
         try:
             warning_text, metrics = self.processor.process_stream(
-                payload_to_slm, tts=self.tts_engine
+                payload_to_slm,
+                tts=self.tts_engine,
+                wait_for_tts=self.wait_for_tts,
             )
             metrics["pipeline_processing_time_ms"] = round(pipeline_time_ms, 1)
             metrics["end_to_end_latency_ms"] = round(
