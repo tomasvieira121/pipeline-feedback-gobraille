@@ -5,3 +5,5 @@ results/
 venv/
 tts/
 .vscode/
+PI4/
+CONFIG.md
