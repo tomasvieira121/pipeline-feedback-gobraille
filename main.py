@@ -530,11 +530,11 @@ def main() -> None:
         help="Plasma Core compatibility mode: JSONL file path, or '-' (default) for stdin",
     )
     parser.add_argument(
+        "--watch",
         "--follow",
-        "--plasma-follow",
         dest="follow",
         action="store_true",
-        help="Keep reading the JSONL file as it grows (like tail -f), for --stream and --plasma",
+        help="Keep watching the JSONL file for new lines as it grows (like tail -f), for --stream and --plasma",
     )
     parser.add_argument(
         "--plasma-hfov",
