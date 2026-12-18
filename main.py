@@ -605,6 +605,7 @@ def main() -> None:
         ollama_model=args.model,
         run_baseline=args.baseline,
         use_tts=args.tts,
+        wait_for_tts=True,
     )
 
     try:
