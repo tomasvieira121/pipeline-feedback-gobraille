@@ -214,7 +214,7 @@ class DetectionPrioritizer:
         self.max_distance_dynamic = max_distance_dynamic
 
     # computes a weighted composite score for a single detection
-    def compute_score(self, det: dict) -> float:
+    def compute_score(self, det: dict, adjusted_risk_plasma_core: bool = False) -> float:
         category = get_nested_value(det, "classification", "category", default="")
         risk_label = get_nested_value(det, "semantic_relations", "risk_level", default="low")
         distance = get_nested_value(det, "spatial_metrics", "estimated_distance", default=math.inf)
@@ -230,11 +230,20 @@ class DetectionPrioritizer:
         dist_s = distance_score(distance, max_dist)
         az_s = azimuth_score(azimuth)
 
+        # plasma core risk already includes distance and corridor, so w_dist and w_az are absorbed into w_risk
+        if adjusted_risk_plasma_core:
+            w_risk = self.w_risk + self.w_dist + self.w_az
+            w_ttc = self.w_ttc
+            w_dist = 0.0
+            w_az = 0.0
+        else:
+            w_risk, w_ttc, w_dist, w_az = self.w_risk, self.w_ttc, self.w_dist, self.w_az
+
         score = (
-            self.w_risk * risk_w
-            + self.w_ttc  * ttc_s
-            + self.w_dist * dist_s
-            + self.w_az   * az_s
+            w_risk * risk_w
+            + w_ttc  * ttc_s
+            + w_dist * dist_s
+            + w_az   * az_s
         )
 
         logger.debug(
@@ -247,7 +256,11 @@ class DetectionPrioritizer:
         return score
 
     # sorts the detection list by score and truncates to top-N
-    def prioritize(self, valid_detections: list[dict]) -> list[dict]:
+    def prioritize(
+        self,
+        valid_detections: list[dict],
+        adjusted_risk_plasma_core: bool = False,
+    ) -> list[dict]:
 
         if not valid_detections:
             logger.info("No valid detections to prioritize.")
@@ -255,7 +268,10 @@ class DetectionPrioritizer:
 
         scored = []
         for det in valid_detections:
-            score = self.compute_score(det)
+            score = self.compute_score(
+                det,
+                adjusted_risk_plasma_core=adjusted_risk_plasma_core,
+            )
 
             enriched = dict(det)
             enriched["_priority_score"] = round(score, 4)
@@ -326,7 +342,11 @@ class ValidationPrioritizationPipeline:
         valid_detections = self.validator.validate(raw_payload)
 
         # step 2 — prioritization
-        prioritized_detections = self.prioritizer.prioritize(valid_detections)
+        source = get_nested_value(raw_payload, "metadata", "source", default="")
+        prioritized_detections = self.prioritizer.prioritize(
+            valid_detections,
+            adjusted_risk_plasma_core=(source == "plasma_core"),
+        )
 
         # assemble the output payload preserving metadata and global_context
         output_payload = {
