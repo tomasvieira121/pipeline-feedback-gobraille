@@ -314,6 +314,7 @@ PLASMA_HISTORY_WINDOW_S: float = 1.0
 PLASMA_MIN_HISTORY_S: float = 0.3
 PLASMA_MIN_APPROACH_SPEED: float = 0.3   # m/s
 PLASMA_LATERAL_SHIFT: float = 0.05       # fraction of the frame width
+PLASMA_SPEED_EMA_ALPHA: float = 0.4      # exponential smoothing factor for approach speed
 
 # no line for longer than this is a pipeline failure, not an empty scene
 PLASMA_STALL_TIMEOUT_S: float = 2.0
@@ -349,6 +350,8 @@ class PlasmaCoreAdapter:
 
         # per track samples of (timestamp, distance, x_center)
         self._track_history: dict[int, deque[tuple[float, float | None, float]]] = {}
+        # per track smoothed approach speed (m/s)
+        self._track_speed_ema: dict[int, float] = {}
 
         # ocr texts found in the last converted payload
         self.last_ocr_texts: list[dict[str, Any]] = []
@@ -363,6 +366,7 @@ class PlasmaCoreAdapter:
     # clears the per track history
     def reset(self) -> None:
         self._track_history.clear()
+        self._track_speed_ema.clear()
         self.last_ocr_texts = []
         self.last_capture_age_ms = None
         self._last_timestamp = None
@@ -422,7 +426,7 @@ class PlasmaCoreAdapter:
             return "medium"
         return "low"
 
-    # estimates movement state and approach speed (m/s) from the recent samples of a track
+    # estimates filtered movement state and approach speed (m/s) from the recent samples of a track
     def update_motion(
         self,
         track_id: int,
@@ -435,14 +439,32 @@ class PlasmaCoreAdapter:
         while history and timestamp - history[0][0] > self.history_window_s:
             history.popleft()
 
-        t0, d0, x0 = history[0]
+        t0, _, x0 = history[0]
         dt = timestamp - t0
         if dt < PLASMA_MIN_HISTORY_S:
             return None, None
 
-        speed = None
-        if distance is not None and d0 is not None:
-            speed = (d0 - distance) / dt
+        # linear regression (least squares) over valid distance samples in the window
+        valid_pts = [(t - t0, d) for t, d, _ in history if d is not None]
+        raw_speed: float | None = None
+        if len(valid_pts) >= 2 and (valid_pts[-1][0] - valid_pts[0][0]) >= PLASMA_MIN_HISTORY_S:
+            n = len(valid_pts)
+            mean_t = sum(t for t, _ in valid_pts) / n
+            mean_d = sum(d for _, d in valid_pts) / n
+            var_t = sum((t - mean_t) ** 2 for t, _ in valid_pts)
+            if var_t > 0.0:
+                cov_td = sum((t - mean_t) * (d - mean_d) for t, d in valid_pts)
+                raw_speed = -(cov_td / var_t)
+
+        speed: float | None = None
+        if raw_speed is not None:
+            prev = self._track_speed_ema.get(track_id)
+            speed = raw_speed if prev is None else (
+                PLASMA_SPEED_EMA_ALPHA * raw_speed + (1.0 - PLASMA_SPEED_EMA_ALPHA) * prev
+            )
+            self._track_speed_ema[track_id] = speed
+        elif not valid_pts:
+            self._track_speed_ema.pop(track_id, None)
 
         if speed is not None and speed >= PLASMA_MIN_APPROACH_SPEED:
             return "approaching", round(speed, 2)
@@ -518,6 +540,7 @@ class PlasmaCoreAdapter:
         # a timestamp going back means the service restarted, so old track ids are meaningless
         if self._last_timestamp is not None and timestamp < self._last_timestamp - PLASMA_RESTART_BACKJUMP_S:
             self._track_history.clear()
+            self._track_speed_ema.clear()
             self._restart_detected = True
             logger.warning("Reinício do Plasma Core detetado (timestamp recuou).")
         self._last_timestamp = timestamp
@@ -556,6 +579,7 @@ class PlasmaCoreAdapter:
             history = self._track_history[tid]
             if not history or timestamp - history[-1][0] > self.history_window_s:
                 del self._track_history[tid]
+                self._track_speed_ema.pop(tid, None)
 
         self.last_ocr_texts = ocr_texts
 
